@@ -52,6 +52,11 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 
 /* ---------------------------------------------------------- recherche floue */
 
+// Comparaison de noms à la française. Un comparateur créé une fois : appeler
+// localeCompare(x, 'fr') le recrée à chaque comparaison, et un tri en fait des milliers.
+const triFr = new Intl.Collator('fr').compare;
+const triFrNum = new Intl.Collator('fr', { numeric: true }).compare;
+
 // Sans accents, sans ponctuation : "Panthéon" et "pantheon" doivent se valoir.
 const norm = (s) => String(s ?? '')
   .normalize('NFD').replace(/\p{Mn}/gu, '') // marques diacritiques décomposées
@@ -424,12 +429,29 @@ function distanceTo(theater) {
 
 const fmtKm = (km) => (km == null ? '' : km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1).replace('.', ',')} km`);
 // AlloCine sert des vignettes redimensionnees : inutile de tirer l'affiche pleine taille.
-const thumb = (url) => (url ? url.replace('.net/img/', '.net/r_200_300/img/') : null);
+// Vignette 200 x 300 du CDN d'AlloCiné, pour les trois formes d'adresse : les
+// affiches en /pictures/ et /medias/ arrivaient en pleine taille (100 à 300 Ko).
+const thumb = (url) => (url ? url.replace(/\.net\/(img|pictures|medias)\//, '.net/r_200_300/$1/') : null);
 // Date et heure de PARIS (format suédois = AAAA-MM-JJ), où que soit le téléphone :
 // les séances sont à l'heure de Paris, même consultées depuis l'étranger.
+// Formateurs créés une fois et résultat gardé une seconde : ces deux fonctions sont
+// appelées des milliers de fois par les tris et les filtres.
 const HEURE_PARIS = { timeZone: 'Europe/Paris' };
-const todayStr = () => new Date().toLocaleDateString('sv', HEURE_PARIS);
-const nowHHMM = () => new Date().toLocaleTimeString('sv', { ...HEURE_PARIS, hour: '2-digit', minute: '2-digit' });
+const FMT_JOUR = new Intl.DateTimeFormat('sv', HEURE_PARIS);
+const FMT_HEURE = new Intl.DateTimeFormat('sv', { ...HEURE_PARIS, hour: '2-digit', minute: '2-digit' });
+const parisMaintenant = { a: -1, jour: '', heure: '' };
+function lireParis() {
+  const s = Math.floor(Date.now() / 1000);
+  if (s !== parisMaintenant.a) {
+    const d = new Date();
+    parisMaintenant.a = s;
+    parisMaintenant.jour = FMT_JOUR.format(d);
+    parisMaintenant.heure = FMT_HEURE.format(d);
+  }
+  return parisMaintenant;
+}
+const todayStr = () => lireParis().jour;
+const nowHHMM = () => lireParis().heure;
 function demainStr() {
   const d = new Date(todayStr() + 'T12:00:00');
   d.setDate(d.getDate() + 1);
@@ -650,14 +672,14 @@ function refreshPlaceLists() {
 
   // `numeric` pour que Paris 2e vienne avant Paris 10e.
   const cities = [...new Set(state.theaters.filter(inDept).map((t) => t.city))]
-    .sort((a, b) => a.localeCompare(b, 'fr', { numeric: true }));
+    .sort((a, b) => triFrNum(a, b));
   if (f.city && !cities.includes(f.city)) f.city = '';
   $('#city').innerHTML = `<option value="">Toutes les villes</option>` +
     cities.map((c) => `<option value="${esc(c)}" ${c === f.city ? 'selected' : ''}>${esc(c)}</option>`).join('');
 
   const list = state.theaters
     .filter((t) => inDept(t) && (!f.city || t.city === f.city))
-    .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+    .sort((a, b) => triFr(a.name, b.name));
   if (f.theater && !list.some((t) => t.id === f.theater)) f.theater = '';
   $('#theater').innerHTML = `<option value="">Tous les cinémas (${list.length})</option>` +
     list.map((t) => `<option value="${t.id}" ${t.id === f.theater ? 'selected' : ''}>${esc(t.name)} — ${esc(t.city)}</option>`).join('');
@@ -666,7 +688,7 @@ function refreshPlaceLists() {
 function buildGenres() {
   const set = new Set();
   for (const m of Object.values(state.day?.movies || {})) for (const g of m.genres || []) set.add(g);
-  const genres = [...set].sort((a, b) => a.localeCompare(b, 'fr'));
+  const genres = [...set].sort((a, b) => triFr(a, b));
   if (state.filters.genre && !genres.includes(state.filters.genre)) state.filters.genre = '';
   $('#genre').innerHTML = `<option value="">Tous les genres</option>` +
     genres.map((g) => `<option value="${esc(g)}" ${g === state.filters.genre ? 'selected' : ''}>${esc(g)}</option>`).join('');
@@ -784,7 +806,7 @@ function sheetTimeline(shows, kind) {
   const isToday = state.date === todayStr();
   const nowMin = slot(nowHHMM());
   const nom = (s) => (kind === 'film' ? state.byId.get(s.t)?.name : state.day.movies[s.m]?.title) || '';
-  const sorted = shows.slice().sort((a, b) => slot(a.s) - slot(b.s) || nom(a).localeCompare(nom(b), 'fr'));
+  const sorted = shows.slice().sort((a, b) => slot(a.s) - slot(b.s) || triFr(nom(a), nom(b)));
   const prochaine = isToday ? sorted.find((s) => slot(s.s) >= nowMin) : null;
   let moment = null;
   return `<div class="sheet-timeline">${sorted.map((s) => {
@@ -841,7 +863,7 @@ function favBtn(id) {
 
 function movieCard(m, theaterMap, total, { full = false, jours = '' } = {}) {
   const rows = [...theaterMap.entries()]
-    .map(([tid, shows]) => ({ t: state.byId.get(tid), shows }))
+    .map(([tid, shows]) => ({ t: state.byId.get(tid), shows, prochaine: nextSlot(shows) }))
     .filter((r) => r.t)
     .sort((a, b) => {
       const fa = state.favs.has(a.t.id) ? 0 : 1, fb = state.favs.has(b.t.id) ? 0 : 1;
@@ -850,10 +872,10 @@ function movieCard(m, theaterMap, total, { full = false, jours = '' } = {}) {
       // tôt, la salle qui projette le plus tôt doit être en tête de la carte.
       // Sinon : par distance si un point de départ est donné, et par défaut
       // par prochaine séance — plus utile que l'ordre alphabétique.
-      const soonest = (r) => nextSlot(r.shows);
+      const soonest = (r) => r.prochaine;
       if (state.origin && state.sort !== 'next') return (distanceTo(a.t) ?? 1e9) - (distanceTo(b.t) ?? 1e9);
       const d = soonest(a) - soonest(b);
-      return (Number.isNaN(d) ? 0 : d) || a.t.name.localeCompare(b.t.name, 'fr');
+      return (Number.isNaN(d) ? 0 : d) || triFr(a.t.name, b.t.name);
     });
 
   const key = `m${m.id}`;
@@ -924,9 +946,9 @@ function theaterCard(t, movieMap, total, { full = false, jours = '' } = {}) {
       // le plus tôt d'abord. Sinon, les films les plus programmés.
       if (full || state.sort === 'next') {
         const d = nextSlot(a.shows) - nextSlot(b.shows);
-        return (Number.isNaN(d) ? 0 : d) || a.m.title.localeCompare(b.m.title, 'fr');
+        return (Number.isNaN(d) ? 0 : d) || triFr(a.m.title, b.m.title);
       }
-      return b.shows.length - a.shows.length || a.m.title.localeCompare(b.m.title, 'fr');
+      return b.shows.length - a.shows.length || triFr(a.m.title, b.m.title);
     });
 
   const key = `t${t.id}`;
@@ -986,13 +1008,13 @@ function sortEntries(entries, kind) {
     if (kind === 'films') {
       const A = state.day.movies[ka], B = state.day.movies[kb];
       switch (sort) {
-        case 'alpha': return A.title.localeCompare(B.title, 'fr');
+        case 'alpha': return triFr(A.title, B.title);
         case 'rating': return (noteFilm(B)?.valeur || 0) - (noteFilm(A)?.valeur || 0);
         case 'press': return (B.pressRating || 0) - (A.pressRating || 0);
         case 'recent': return String(B.releaseDate || '').localeCompare(String(A.releaseDate || ''));
         case 'next': return firstTime(sa) - firstTime(sb);
         case 'near': return state.origin ? nearest(sa) - nearest(sb) : total(sb) - total(sa);
-        default: return total(sb) - total(sa) || A.title.localeCompare(B.title, 'fr');
+        default: return total(sb) - total(sa) || triFr(A.title, B.title);
       }
     }
     const A = state.byId.get(ka), B = state.byId.get(kb);
@@ -1001,8 +1023,8 @@ function sortEntries(entries, kind) {
     switch (sort) {
       case 'popular': return total(sb) - total(sa);
       case 'next': return firstTime(sa) - firstTime(sb);
-      case 'near': return state.origin ? (distanceTo(A) ?? 1e9) - (distanceTo(B) ?? 1e9) : A.name.localeCompare(B.name, 'fr');
-      default: return A.name.localeCompare(B.name, 'fr');
+      case 'near': return state.origin ? (distanceTo(A) ?? 1e9) - (distanceTo(B) ?? 1e9) : triFr(A.name, B.name);
+      default: return triFr(A.name, B.name);
     }
   });
 }
@@ -1400,7 +1422,7 @@ function render() {
   }
 
   liste = state.view === 'hours'
-    ? { type: 'hours', items: shows.slice().sort((a, b) => slot(a.s) - slot(b.s) || (state.day.movies[a.m]?.title || '').localeCompare(state.day.movies[b.m]?.title || '', 'fr')) }
+    ? { type: 'hours', items: shows.slice().sort((a, b) => slot(a.s) - slot(b.s) || triFr(state.day.movies[a.m]?.title || '', state.day.movies[b.m]?.title || '')) }
     : { type: state.view, items: entries };
   const classe = { films: 'film-grid', theaters: 'cine-grid', hours: 'hr-list' }[state.view] || 'film-grid';
   renderFilmSheet();
@@ -1919,7 +1941,7 @@ async function renderWlWeek() {
   }
   if (!films.size) { box.hidden = true; return; }
 
-  const liste = [...films.values()].sort((a, b) => a.jours[0].localeCompare(b.jours[0]) || a.m.title.localeCompare(b.m.title, 'fr'));
+  const liste = [...films.values()].sort((a, b) => a.jours[0].localeCompare(b.jours[0]) || triFr(a.m.title, b.m.title));
   $('#wlWeekRow').innerHTML = liste.map(({ m, jours }) => {
     const quand = jours.map((j) => (j === auj ? "auj." : fmtDate(j)[0])).join(', ');
     const vignette = thumb(m.poster);
