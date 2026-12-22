@@ -277,6 +277,12 @@ function startRefresh(days, { refetch = false } = {}) {
   child.stdout.on('data', push);
   child.stderr.on('data', push);
 
+  // Node introuvable ou bloque (antivirus) : sans cet ecouteur, tout le serveur s'arreterait.
+  child.on('error', (err) => {
+    refresh.running = false;
+    refresh.code = 1;
+    refresh.error = { kind: 'crash', message: `La mise à jour n'a pas pu démarrer (${err.message}).` };
+  });
   child.on('close', (code, signal) => {
     refresh.running = false;
     refresh.code = code;
@@ -324,6 +330,17 @@ function origineAcceptee(req) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Un site pirate peut faire pointer son propre nom de domaine vers 127.0.0.1 : ses
+ * requetes ont alors l'air de venir de l'app. On n'accepte donc que des noms qu'il ne
+ * peut pas detourner : adresse IP, nom sans point (localhost, nom du PC), .local, .ts.net.
+ */
+function hoteAccepte(req) {
+  const nom = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+  return /^\[[0-9a-f:.]+\]$/.test(nom) || /^\d+(\.\d+){3}$/.test(nom) || /^[a-z0-9_-]+$/.test(nom)
+    || /\.(local|localhost|ts\.net)$/.test(nom);
 }
 
 // Adresse https://<pc>.<reseau>.ts.net, connue des que Tailscale est relie.
@@ -376,6 +393,8 @@ const server = http.createServer((req, res) => {
 async function traiter(req, res) {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const route = url.pathname;
+
+  if (!hoteAccepte(req)) return send(req, res, 403, JSON.stringify({ error: 'hote refuse' }));
 
   // Le marque-page watchlist est la seule exception : il vient forcement de
   // letterboxd.com, et sa propre route revalide l'origine.
@@ -485,6 +504,7 @@ async function traiter(req, res) {
       'Access-Control-Allow-Private-Network': 'true',
     };
     if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    if (req.method !== 'POST') { res.writeHead(405, cors); return res.end(); }
 
     let body = '';
     for await (const chunk of req) { body += chunk; if (body.length > 10000) break; }
@@ -501,7 +521,7 @@ async function traiter(req, res) {
       if (present) films = [film, ...films];
 
       fs.mkdirSync(DATA, { recursive: true });
-      fs.writeFileSync(f, JSON.stringify({ ...actuel, recuLe: new Date().toISOString(), films }, null, 1));
+      ecrireAtomique(f, JSON.stringify({ ...actuel, recuLe: new Date().toISOString(), films }, null, 1));
 
       const corps = JSON.stringify({ films: films.length, action: present ? 'ajoute' : 'retire' });
       res.writeHead(200, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
@@ -548,7 +568,7 @@ async function traiter(req, res) {
 
       const pseudo = typeof recu.pseudo === 'string' ? recu.pseudo.slice(0, 60) : null;
       fs.mkdirSync(DATA, { recursive: true });
-      fs.writeFileSync(path.join(DATA, 'watchlist.json'),
+      ecrireAtomique(path.join(DATA, 'watchlist.json'),
         JSON.stringify({ recuLe: new Date().toISOString(), pseudo, films }, null, 1));
 
       const corps = JSON.stringify({ recus: films.length });
@@ -728,7 +748,7 @@ async function traiter(req, res) {
       if (!Array.isArray(ids)) throw new Error('format');
       const clean = ids.filter((x) => typeof x === 'string' && /^[A-Z0-9]{1,10}$/.test(x)).slice(0, 200);
       fs.mkdirSync(DATA, { recursive: true });
-      fs.writeFileSync(path.join(DATA, 'favorites.json'), JSON.stringify(clean));
+      ecrireAtomique(path.join(DATA, 'favorites.json'), JSON.stringify(clean));
       return send(req, res, 200, JSON.stringify({ saved: clean.length }));
     } catch {
       return send(req, res, 400, JSON.stringify({ error: 'liste invalide' }));

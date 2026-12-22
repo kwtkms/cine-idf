@@ -88,6 +88,18 @@
           <span>Genre</span>
           <select id="genre"><option value="">Tous les genres</option></select>
         </label>
+
+        <label class="field">
+          <span>Événements</span>
+          <select id="evSel">
+            <option value="">Toutes les séances</option>
+            <option value="tous">Tous les événements</option>
+            <option value="ap">Avant-premières</option>
+            <option value="spectacle">Opéra, ballet, théâtre, concerts</option>
+            <option value="special">Séances et soirées spéciales</option>
+            <option value="classique">Classiques en salle</option>
+          </select>
+        </label>
       </div>
 
       <!-- Où -->
@@ -217,14 +229,28 @@
       <h2 class="wl-week-title">Ta watchlist cette semaine</h2>
       <div class="wl-week-row" id="wlWeekRow"></div>
     </section>
+    <section class="ev-bar" id="evBar" hidden aria-label="Événements">
+      <div class="ev-head">
+        <h2 class="ev-title" id="evTitle">Événements</h2>
+        <button class="btn ghost small" id="evClose" title="Revenir à toutes les séances">Fermer</button>
+      </div>
+      <div class="chips ev-cats" id="evCats"></div>
+      <p class="hint ev-hint" id="evHint"></p>
+      <div class="ev-agenda" id="evAgenda" hidden>
+        <h3 class="ev-sub" id="evAgendaTitle">Les prochains jours</h3>
+        <div class="wl-week-row" id="evAgendaRow"></div>
+      </div>
+    </section>
     <div class="toolbar">
       <div class="segmented" id="view" role="group" aria-label="Affichage">
         <button class="chip active" data-view="films">Par film</button>
         <button class="chip" data-view="theaters">Par cinéma</button>
         <button class="chip" data-view="hours">Par heure</button>
       </div>
+      <button class="chip ev-toggle" id="evToggle" aria-pressed="false">Événements</button>
       <!-- Raccourcis du téléphone, sur la même ligne que le tri -->
       <div class="quick" id="quick">
+        <button class="chip" data-quick="event">Événements</button>
         <button class="chip" data-quick="soir">Soirée</button>
         <button class="chip" data-quick="aprem">Après-midi</button>
         <button class="chip" data-quick="vo">VO</button>

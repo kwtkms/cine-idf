@@ -117,7 +117,8 @@ const exec = liste.filter((r) => EXECUTABLE.test(r));
 console.log(`${sortie} : ${liste.length} fichiers, ${Math.round(fs.statSync(sortie).size / 1024)} Ko${exec.length ? ` · executables : ${exec.join(', ')}` : ''}`);
 }
 
-const bureau = path.join(os.homedir(), 'Desktop');
+// Par defaut, les zips vont dans le dossier du projet (celui qui contient cine-idf), pas sur le Bureau.
+const bureau = path.dirname(ROOT);
 if (cible) {
   fabriquer(path.resolve(sortieDemandee || path.join(bureau, `cine-idf-${cible}.zip`)), cible);
 } else {

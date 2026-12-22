@@ -19,7 +19,7 @@ géolocalisation et carte UGC en moins d'une minute, puis les séances au fil de
 Sur **Mac**, même principe avec `Installer Cine IDF.command` : il crée une app « Ciné IDF »
 sur le Bureau (AppleScript + `start.sh`, avec l'icône). Le zip se fabrique avec
 **`npm run zip`** (`src/make-zip.js`), qui sort deux zips — `cine-idf-windows.zip` et
-`cine-idf-mac.zip`, chacun sans les fichiers de l'autre système. Il exclut `data/` et garde la permission
+`cine-idf-mac.zip`, rangés dans le dossier parent de `cine-idf`, chacun sans les fichiers de l'autre système. Il exclut `data/` et garde la permission
 « exécutable » des scripts Mac, que l'Explorateur Windows perdrait.
 Détails pour la personne qui reçoit : `INSTALLATION.md`.
 
@@ -120,6 +120,16 @@ Raccourcis : **/** place le curseur dans la recherche, **Échap** la vide ou fer
   note presse, sorties récentes, **prochaine séance**.
 - Sur la journée du jour, les séances qui commencent dans moins de 2 h sont
   surlignées, et la prochaine de chaque salle est annotée « dans 25 min ».
+- **Événements** (01/12/2026) : bouton « Événements » (pastille au début des raccourcis
+  sur téléphone, à côté de « Par heure » sur ordinateur, liste dans les filtres). Un
+  bandeau trie les séances en **Avant-premières**, **Opéra, ballet, théâtre** (genres
+  AlloCiné Opéra/Spectacle/Concert, ou titre du type « (The Royal Ballet) »,
+  « (Comédie-Française) »), **Séances spéciales** (type AlloCiné « événement spécial »,
+  genre Divers, mots sûrs du titre : ciné-club, ciné-concert, rétrospective, festival…)
+  et **Classiques** (films de plus de 20 ans, hors « Tout »). Dessous, « Les prochains
+  jours » liste tous les événements des jours récupérés. Les films concernés portent une
+  pastille. Limite : AlloCiné ne signale pas les rencontres avec l'équipe séance par
+  séance, seules celles écrites dans le titre sont repérées.
 
 Filtres et favoris sont mémorisés dans le navigateur.
 
@@ -185,6 +195,9 @@ navigateurs séparés coupés du serveur : les deux ajouts et le retrait sont co
 Sécurité : le serveur n'écoute toujours que sur la machine (127.0.0.1) ; Tailscale
 relaie localement. Seule l'adresse `.ts.net` de CE PC est acceptée en plus de
 localhost, pas n'importe quel `*.ts.net`.
+Depuis le 22/12/2026, le serveur refuse aussi (403) toute requête adressée à un nom de
+domaine étranger (en-tête `Host`) : un site ne peut plus se faire passer pour l'app en
+pointant son domaine vers 127.0.0.1.
 
 L'ancien mode réseau local (`HOST=0.0.0.0`, même wifi, sans hors ligne) existe
 toujours mais n'a plus d'intérêt.
@@ -310,7 +323,7 @@ film pas encore à l'affiche : il sera signalé dès qu'une séance existe.
 | `node src/scrape.js --theaters-only` | met à jour la seule liste des salles |
 | `npm start` | serveur seul (port 4173, ou `PORT=8080 npm start`) |
 | `node src/letterboxd-watchlist.js <pseudo>` | relit la watchlist Letterboxd publique |
-| `npm run zip` | fabrique `cine-idf-windows.zip` et `cine-idf-mac.zip` sur le Bureau (sans tes données) |
+| `npm run zip` | fabrique `cine-idf-windows.zip` et `cine-idf-mac.zip` dans le dossier parent (sans tes données) |
 | `npm run verify` | compare séance par séance l'app et AlloCiné, aujourd'hui et demain (~10 min ; `-- --days=5` pour tout) |
 | `npm run calibrate` | remesure le débit toléré par AlloCiné (~6 min) |
 | `npm run geocode` | (re)calcule les coordonnées des salles (`--force` pour tout refaire) |
@@ -356,8 +369,15 @@ Le reste est géré tout seul :
   suivants 24 h — la mise à jour ne refait donc pas tout. Sauf pour un jour encore
   **creux** (moins de 40 % d'une journée normale : programme pas encore publié,
   typiquement le mercredi vu depuis le lundi) : il est revérifié toutes les 2 h, pour
-  que la nouvelle semaine apparaisse dès sa publication. L'app le signale par un
+  que la nouvelle semaine apparaisse dès sa publication. Le lundi et le mardi, les jours
+  à partir du mercredi suivant sont relus toutes les 4 h (2 h pour demain), car leur
+  programme sort salle par salle. L'app le signale par un
   bandeau et un point sur la date ;
+- **version VF / VOST** (`src/version.js`) : une version originale n'est « VF » que si le
+  français est la seule langue du film. AlloCiné liste toutes les langues entendues :
+  « In the Mood for Love » y est cantonais + français. Quand une règle de lecture
+  change, augmenter `REGLES` dans `src/freshness.js` : les jours déjà enregistrés sont
+  relus à la mise à jour suivante. Même chose pour une relecture coupée en route ;
 - **ordre de priorité** : tes cinémas favoris ★ d'abord (l'app envoie la liste au
   serveur), puis les salles les plus fournies — tes salles sont à jour en quelques
   secondes, l'essentiel de la programmation en deux ou trois minutes ;
@@ -392,7 +412,7 @@ Le reste est géré tout seul :
   ainsi que les notes Letterboxd — une fenêtre laissée ouverte n'en voyait plus de nouvelles.
 
 **Vérification** : double-clic sur `Controle des seances Cine IDF.cmd` dans le dossier (ou `node src/verify.js` — `npm run verify` est souvent bloqué par PowerShell, « exécution de scripts désactivée »). Elle retélécharge chaque salle en direct et liste les
-écarts. Le 14/09/2026, après corrections : 0 séance manquante et 0 en trop sur aujourd'hui
+écarts, version (VF / VOST) comprise. Le 14/09/2026, après corrections : 0 séance manquante et 0 en trop sur aujourd'hui
 et demain ; les seuls écarts des jours suivants étaient des programmes publiés pendant
 la vérification elle-même.
 

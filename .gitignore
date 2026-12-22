@@ -1,3 +1,14 @@
 data/
 node_modules/
 serveur-cache.vbs
+dist/
+build/
+out/
+.next/
+.cache/
+*.db
+*.sqlite
+.env*
+*.key
+*.pem
+*.log

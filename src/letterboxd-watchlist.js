@@ -146,6 +146,9 @@ export async function syncWatchlist(pseudoDemande, { ecrire = true } = {}) {
     if (annonce != null && Math.abs(uniques.length - annonce) > Math.max(2, annonce * 0.02)) {
       throw new Error(`lecture incomplète (${uniques.length} films lus sur ${annonce}), nouvel essai plus tard`);
     }
+    // Aucun film et aucun compteur : page de verification anti-robots ou mise en page
+    // changee, pas une watchlist vide. On garde la liste precedente.
+    if (!uniques.length && annonce !== 0) throw new Error('page Letterboxd illisible, liste précédente conservée');
     if (!ecrire) return { pseudo, at, ok: true, error: null, count: uniques.length, annonce, films: uniques };
 
     fs.mkdirSync(DATA, { recursive: true });

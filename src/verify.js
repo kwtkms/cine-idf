@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { request, warmUp, configureThrottle } from './allocine.js';
 import { localDate } from './freshness.js';
+import { versionOf } from './version.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA = path.join(ROOT, 'data');
@@ -55,7 +56,12 @@ async function live(id, date) {
       if (!m) continue;
       for (const list of Object.values(e.showtimes || {})) {
         if (!Array.isArray(list)) continue;
-        for (const s of list) if (s?.startsAt) out.set(`${m}|${s.startsAt.slice(11, 16)}`, e.movie.title);
+        for (const s of list) {
+          if (!s?.startsAt) continue;
+          const k = `${m}|${s.startsAt.slice(11, 16)}`;
+          if (!out.has(k)) out.set(k, { title: e.movie.title, v: new Set() });
+          out.get(k).v.add(versionOf(s, e.movie.languages || []));
+        }
       }
     }
   }
@@ -67,6 +73,7 @@ await warmUp();
 
 const missing = [];
 const extra = [];
+const versions = [];
 const totals = {};
 const jobs = dates.flatMap((d) => theaters.map((t) => [d, t]));
 let next = 0;
@@ -94,8 +101,18 @@ async function worker() {
     const flagged = new Set(shows.filter((s) => s.x).map((s) => `${s.m}|${s.s}`));
     tot.direct += got.size;
     tot.app += mine.size;
-    for (const [k, title] of got) {
-      if (mine.has(k)) continue;
+    const mesVersions = new Map();
+    for (const s of shows) {
+      const k = `${s.m}|${s.s}`;
+      mesVersions.set(k, [...(mesVersions.get(k) || []), s.v]);
+    }
+    for (const [k, { title, v }] of got) {
+      if (mine.has(k)) {
+        const direct = [...v].sort().join(' + ');
+        const app = mesVersions.get(k).sort().join(' + ');
+        if (direct !== app) versions.push(`${date} ${t.name} — ${title} a ${k.split('|')[1]} : ${app} dans l'app, ${direct} chez AlloCine`);
+        continue;
+      }
       if (date === today && k.split('|')[1] < at) continue; // deja passee : sans interet
       missing.push(`${date} ${t.name} — ${title} a ${k.split('|')[1]}`);
     }
@@ -117,8 +134,10 @@ console.log(`\nManquantes dans l'app : ${missing.length}`);
 for (const m of missing.slice(0, 40)) console.log(`  - ${m}`);
 console.log(`Affichees mais plus chez AlloCine : ${extra.length}`);
 for (const m of extra.slice(0, 40)) console.log(`  + ${m}`);
+console.log(`Version (VF / VOST) differente : ${versions.length}`);
+for (const m of versions.slice(0, 40)) console.log(`  ~ ${m}`);
 if (unconfirmed) console.log(`Affichees comme non confirmees (« ? » dans l'app, salle perdue par AlloCine) : ${unconfirmed}`);
 if (failed) console.log(`Salles non verifiees (erreur reseau) : ${failed}`);
-console.log(missing.length || extra.length
+console.log(missing.length || extra.length || versions.length
   ? "\nEcarts trouves : si ce sont des programmes publies depuis la derniere mise a jour, cliquer « Mettre a jour » les recupere."
   : '\nAucun ecart : l\'app contient exactement ce qu\'AlloCine publie.');

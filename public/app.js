@@ -43,7 +43,7 @@ const state = {
   cartKeys: new Set(),
   wlHits: new Set(),                           // ids des films du jour présents dedans
   filters: Object.assign(
-    { q: '', depts: [], city: '', theater: '', version: '', from: '', to: '', genre: '', onlyFav: false, hidePast: true, hidePreview: false, radius: '', onlyWatchlist: false, ugcOnly: true, minNote: false },
+    { q: '', depts: [], city: '', theater: '', version: '', from: '', to: '', genre: '', onlyFav: false, hidePast: true, hidePreview: false, radius: '', onlyWatchlist: false, ugcOnly: true, minNote: false, event: '' },
     load('cineidf.filters', {}),
   ),
 };
@@ -173,13 +173,15 @@ function cartToggle(date, show) {
   const k = cartKey(item);
 
   const retiree = state.cartKeys.has(k);
-  if (retiree) state.cart = state.cart.filter((x) => cartKey(x) !== k);
-  else state.cart = [...state.cart, item];
+  if (retiree) {
+    state.cart = state.cart.filter((x) => cartKey(x) !== k);
+    $('#toast').hidden = true; // « Gardée… Annuler » n'a plus d'objet
+  } else state.cart = [...state.cart, item];
 
   state.cartKeys = new Set(state.cart.map(cartKey));
   save('cineidf.cart', state.cart);
   renderCart();
-  if (!retiree) toast(`Gardée : ${item.s}, ${item.titre}`, () => { cartToggle(date, show); syncChips(); });
+  if (!retiree) toast(`Gardée : ${item.s}, ${item.titre}`, () => { if (state.cartKeys.has(k)) cartToggle(date, show); syncChips(); });
 }
 
 /** Chronologique : date puis heure. */
@@ -222,9 +224,36 @@ function alerteSeance(x) {
   if (cartPassee(x)) return '';
   const jour = dayCache.get(x.d);
   if (!jour) return '';
-  const vue = jour.shows.find((s) => s.t === x.t && s.m === x.m && s.s === x.s && s.v === x.v);
+  // Salle absente de cette journée (hors carte UGC, pas encore relue) : on ne sait pas.
+  if (jour.scanned && !jour.scanned.includes(x.t)) return '';
+  const memeHeure = jour.shows.filter((s) => s.t === x.t && s.m === x.m && s.s === x.s);
+  const vue = memeHeure.find((s) => s.v === x.v);
+  if (!vue && memeHeure.length) return `<div class="cart-warn">AlloCiné l'annonce maintenant en ${esc(memeHeure[0].v)}.</div>`;
   if (!vue) return '<div class="cart-warn">N\'apparaît plus sur AlloCiné : à vérifier sur la billetterie.</div>';
   return vue.x ? '<div class="cart-warn">AlloCiné ne confirme plus cette séance : à vérifier sur la billetterie.</div>' : '';
+}
+
+/**
+ * Séances gardées en « VF » alors que le programme dit « VOST » : l'app se trompait
+ * pour les films en VO où l'on entend aussi du français (corrigé le 22/12/2026).
+ * Dans ce sens seulement : deux appareils dont les données n'ont pas le même âge
+ * se renverraient sinon la correction sans fin.
+ */
+function accorderPanier() {
+  const vus = new Set();
+  let change = false;
+  const cart = state.cart.map((x) => {
+    if (x.v !== 'VF' || cartPassee(x)) return x;
+    const memes = (dayCache.get(x.d)?.shows || []).filter((s) => s.t === x.t && s.m === x.m && s.s === x.s);
+    if (memes.length !== 1 || memes[0].v !== 'VOST') return x;
+    change = true;
+    return { ...x, v: 'VOST' };
+  }).filter((x) => !vus.has(cartKey(x)) && vus.add(cartKey(x)));
+  if (!change) return;
+  state.cart = cart;
+  state.cartKeys = new Set(cart.map(cartKey));
+  save('cineidf.cart', cart);
+  syncChips();
 }
 
 /** Entre deux séances d'un même jour : le temps qu'il reste, ou le chevauchement. */
@@ -500,8 +529,17 @@ async function getJSON(url) {
   }
 }
 
+/**
+ * Hors ligne, l'index vient d'une copie qui peut dater d'hier : les jours passés
+ * n'ont rien à faire dans la bande.
+ */
+function sansJoursPasses(index) {
+  if (index) index.days = index.days.filter((d) => d.date >= todayStr());
+  return index;
+}
+
 async function boot() {
-  state.index = await getJSON('/api/index');
+  state.index = sansJoursPasses(await getJSON('/api/index'));
   const theaters = await getJSON('/api/theaters');
   state.ratings = (await getJSON('/api/ratings')) || {};
   state.lbStatus = await getJSON('/api/watchlist/status');
@@ -514,6 +552,11 @@ async function boot() {
   renderDates();
   buildStaticFilters();
   const first = state.index.days.find((d) => d.date === todayStr()) || state.index.days[0];
+  if (!first) {
+    $('#results').innerHTML = `<div class="empty"><h2>Programme périmé</h2>
+      <p>Le PC est injoignable et la copie gardée ici ne couvre plus aujourd'hui. Les séances reviennent dès qu'il répond.</p></div>`;
+    return;
+  }
   await selectDate(first.date);
   await passerSiJourneeFinie();
 
@@ -560,7 +603,10 @@ async function selectDate(date) {
   state.limit = PAGE;
   state.expanded = new Set();
   state.search = null;
-  state.day = await loadDay(date);
+  const day = await loadDay(date);
+  // Un autre jour a été choisi pendant le chargement : c'est lui qui compte.
+  if (state.date !== date) return;
+  state.day = day;
   state.wlHits = watchlistMatches(state.day);
   renderDates();
   buildGenres();
@@ -629,6 +675,7 @@ function buildStaticFilters() {
   $('#hidePast').checked = f.hidePast;
   $('#hidePreview').checked = f.hidePreview;
   $('#minNote').checked = f.minNote;
+  $('#evSel').value = f.event || '';
   $('#sort').value = state.sort;
 
   for (const b of document.querySelectorAll('#versions .chip')) b.classList.toggle('active', (b.dataset.v || '') === f.version);
@@ -694,36 +741,198 @@ function buildGenres() {
     genres.map((g) => `<option value="${esc(g)}" ${g === state.filters.genre ? 'selected' : ''}>${esc(g)}</option>`).join('');
 }
 
-function filteredShows() {
-  if (!state.day) return [];
-  const f = state.filters;
-  const movies = state.day.movies;
-  const isToday = state.date === todayStr();
-  const nowSlot = slot(nowHHMM());
-  const idx = searchIndex();
+/* ---------------------------------------------------------- événements */
 
-  return state.day.shows.filter((s) => {
-    const t = state.byId.get(s.t);
-    if (!t) return false;
-    if (f.depts.length && !f.depts.includes(t.dept)) return false;
-    if (f.city && t.city !== f.city) return false;
-    if (f.theater && s.t !== f.theater) return false;
-    if (f.onlyFav && !state.favs.has(s.t)) return false;
-    if (f.ugcOnly && !t.ugc) return false;
-    if (f.radius && state.origin) {
-      const km = distanceTo(t);
-      if (km == null || km > Number(f.radius)) return false;
+// AlloCiné ne publie pas de libellé « ciné-rencontre » ou « ciné-concert » par
+// séance : on s'appuie sur ce qu'il donne vraiment (séance en avant-première,
+// type « événement spécial », genres Opéra / Spectacle / Concert) et, en
+// complément, sur quelques mots sûrs du titre.
+const EV_CATS = [
+  ['tous', 'Tout'],
+  ['ap', 'Avant-premières'],
+  ['spectacle', 'Opéra, ballet, théâtre'],
+  ['special', 'Séances spéciales'],
+  ['classique', 'Classiques'],
+];
+const EV_GENRES_SCENE = new Set(['Opéra', 'Spectacle', 'Concert', 'Ballet', 'Danse']);
+// Retransmissions : « Casse-Noisette (The Royal Ballet) », « Ruy Blas (Comédie-Française) ».
+const EV_TITRE_SCENE = /\([^)]*(ballet|op[ée]ra|com[ée]die[- ]fran[çc]aise|bolcho|concert|\blive\b)[^)]*\)/i;
+const EV_TITRE_SPECIAL = new RegExp([
+  'avant[- ]premi', 'cin[ée][- ]?(club|concert|d[ée]bat|rencontre|go[ûu]ter|quiz|karaok)',
+  'en pr[ée]sence d', 'r[ée]trospective', 'festival', 's[ée]ance sp[ée]ciale', 'soir[ée]e sp[ée]ciale',
+  'sing[- ]?along', '\\bmarathon\\b(?!\\s+man)', '^(la )?nuit (du|des|de la|de l[\'’]) ?(cin|film|court|horreur|fantastique|zombie|anim)',
+].join('|'), 'i');
+
+// Attractions du Grand Rex (visite, jeu d'évasion), vendues comme des séances.
+const EV_ATTRACTION = /^(rex studios|sauvez le cin[ée]ma)\b/i;
+
+const evCache = new WeakMap();
+/** Ce que le film est, indépendamment de la séance : scène, événement, classique. */
+function evFilm(m) {
+  let r = evCache.get(m);
+  if (r) return r;
+  const genres = m.genres || [];
+  const titre = `${m.title || ''} ${m.originalTitle || ''}`;
+  const scene = genres.some((g) => EV_GENRES_SCENE.has(g)) || EV_TITRE_SCENE.test(titre);
+  const special = !scene && !EV_ATTRACTION.test(m.title || '') && (m.kind === 'SPECIAL_EVENT' || genres.includes('Divers') || EV_TITRE_SPECIAL.test(titre));
+  const annee = Number(todayStr().slice(0, 4));
+  const classique = !scene && !special && Boolean(m.year) && m.year <= annee - 20;
+  const libelle = scene
+    ? (genres.includes('Concert') ? 'Concert' : genres.includes('Opéra') || /ballet|op[ée]ra/i.test(titre) ? 'Opéra · ballet' : 'Spectacle')
+    : special ? 'Événement' : classique ? `Classique · ${m.year}` : '';
+  r = { scene, special, classique, libelle };
+  evCache.set(m, r);
+  return r;
+}
+
+/** La séance entre-t-elle dans la catégorie d'événements demandée ? */
+function estEvent(s, m, cat) {
+  const e = evFilm(m);
+  switch (cat) {
+    case 'ap': return Boolean(s.p);
+    case 'spectacle': return e.scene;
+    case 'special': return e.special;
+    case 'classique': return e.classique;
+    default: return Boolean(s.p) || e.scene || e.special; // « tous » : sans les classiques, trop nombreux
+  }
+}
+
+/** Pastille d'un film : avant-première si une de ses séances l'est, sinon sa nature. */
+function evBadge(m, shows, classe = 'ev-tag') {
+  const e = evFilm(m);
+  const ap = shows?.some((s) => s.p);
+  const texte = e.scene || e.special ? e.libelle
+    : ap ? 'Avant-première'
+    : e.classique && state.filters.event === 'classique' ? e.libelle : '';
+  if (!texte) return '';
+  // Sur l'affiche, la place manque : libellé court, le complet en infobulle.
+  const court = classe === 'tile-ev'
+    ? ({ 'Avant-première': 'Avant-1re', 'Opéra · ballet': 'Opéra' }[texte] || texte.replace(/^Classique · /, ''))
+    : texte;
+  return `<span class="${classe}" title="${esc(texte)}">${esc(court)}</span>`;
+}
+
+/** Tout ce dont dépend le contenu des bandeaux « watchlist » et « prochains jours ». */
+const cleBandeaux = () => JSON.stringify([state.index?.generatedAt, state.index?.days?.map((d) => d.shows), state.filters,
+  state.origin, [...state.favs], state.wlImportedAt, state.watchlist?.length, [...state.wlLocal], state.wlPerso,
+  Object.keys(state.ratings).length, todayStr()]);
+
+/** Filtres de lieu et de version. */
+function gardeLieu(x) {
+  const f = state.filters;
+  const t = state.byId.get(x.t);
+  if (!t) return false;
+  if (f.ugcOnly && !t.ugc) return false;
+  if (f.onlyFav && !state.favs.has(x.t)) return false;
+  if (f.depts.length && !f.depts.includes(t.dept)) return false;
+  if (f.city && t.city !== f.city) return false;
+  if (f.theater && x.t !== f.theater) return false;
+  if (f.version === 'VO' && x.v === 'VF') return false;
+  if (f.version === 'VF' && x.v !== 'VF') return false;
+  if (f.radius && state.origin) {
+    const km = distanceTo(t);
+    if (km == null || km > Number(f.radius)) return false;
+  }
+  return true;
+}
+
+/** Bandeau des événements : catégories avec leur nombre, puis les prochains jours. */
+function renderEvBar(sansEvent) {
+  const f = state.filters;
+  const box = $('#evBar');
+  $('#evToggle').classList.toggle('active', Boolean(f.event));
+  $('#evToggle').setAttribute('aria-pressed', String(Boolean(f.event)));
+  if (!f.event) { box.hidden = true; return; }
+  box.hidden = false;
+  const movies = state.day.movies;
+  const n = Object.fromEntries(EV_CATS.map(([c]) => [c, 0]));
+  for (const s of sansEvent) {
+    const m = movies[s.m];
+    if (!m) continue;
+    for (const [c] of EV_CATS) if (estEvent(s, m, c)) n[c]++;
+  }
+  $('#evCats').innerHTML = EV_CATS.map(([c, nom]) =>
+    `<button class="chip ${f.event === c ? 'active' : ''}" data-ev="${c}">${esc(nom)} <i class="ev-n">${n[c]}</i></button>`).join('');
+  const [, num] = fmtDate(state.date);
+  $('#evTitle').textContent = `Événements · ${num}`;
+  $('#evHint').textContent = f.event === 'classique'
+    ? 'Films sortis il y a plus de 20 ans et repassés en salle.'
+    : "D'après AlloCiné. Une rencontre avec l'équipe n'y est pas toujours indiquée : vérifie sur la page de réservation.";
+  renderEvAgenda().catch(() => {});
+}
+
+let evAgendaKey = '';
+let evAgendaToken = 0;
+/** Les événements des jours suivants, comme la bande « watchlist de la semaine ». */
+async function renderEvAgenda() {
+  const f = state.filters;
+  const cle = cleBandeaux();
+  if (cle === evAgendaKey) return;
+  evAgendaKey = cle;
+  const token = ++evAgendaToken;
+  const box = $('#evAgenda');
+  if (!f.event || !state.index) { box.hidden = true; return; }
+  const auj = todayStr();
+  const maintenant = slot(nowHHMM());
+  const films = new Map(); // id -> { m, jours: [date], shows: [] }
+  for (const d of state.index.days) {
+    if (d.date < auj) continue;
+    const day = await loadDay(d.date);
+    if (token !== evAgendaToken) return;
+    if (!day) continue;
+    const garde = filtreDe(day);
+    for (const x of day.shows) {
+      const m = day.movies[x.m];
+      if (!m || !garde(x)) continue;
+      if (d.date === auj && slot(x.s) < maintenant) continue;
+      let e = films.get(x.m);
+      if (!e) films.set(x.m, (e = { m, jours: [], shows: [] }));
+      if (e.jours.at(-1) !== d.date) e.jours.push(d.date);
+      if (e.shows.length < 3) e.shows.push(x);
     }
-    if (f.version === 'VO' && s.v === 'VF') return false;
-    if (f.version === 'VF' && s.v !== 'VF') return false;
+  }
+  if (!films.size) { box.hidden = true; return; }
+  const liste = [...films.values()].sort((a, b) => a.jours[0].localeCompare(b.jours[0]) || triFr(a.m.title, b.m.title));
+  $('#evAgendaRow').innerHTML = liste.slice(0, 80).map(({ m, jours, shows }) => {
+    const quand = jours.slice(0, 4).map((j) => (j === auj ? 'auj.' : fmtDate(j)[0])).join(', ') + (jours.length > 4 ? '…' : '');
+    const vignette = thumb(m.poster);
+    const e = evFilm(m);
+    const nature = e.scene || e.special ? e.libelle : shows.some((s) => s.p) ? 'Avant-première' : e.libelle;
+    return `<button class="wl-week-item ev-item" data-ev-film="${m.id}" data-ev-date="${jours[0]}" title="Voir les séances">
+      <span class="wl-week-poster">${vignette ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(vignette)}" alt="">` : ''}</span>
+      <span class="wl-week-name">${esc(m.title)}</span>
+      ${nature ? `<span class="ev-nature">${esc(nature)}</span>` : ''}
+      <span class="wl-week-days">${esc(quand)}</span>
+    </button>`;
+  }).join('');
+  $('#evAgendaTitle').textContent = `Les prochains jours · ${plural(liste.length, 'événement')}`;
+  box.hidden = false;
+}
+
+/**
+ * Le filtre complet, pour n'importe quelle journée. Liste, fiches, bandeaux et
+ * suggestions passent tous par ici : un compte affiché quelque part correspond
+ * toujours à ce qu'on trouve en touchant.
+ */
+function filtreDe(day, { sansEvent = false } = {}) {
+  const f = state.filters;
+  const movies = day.movies;
+  const isToday = day.date === todayStr();
+  const nowSlot = slot(nowHHMM());
+  const idx = searchIndex(day);
+  const wl = !f.onlyWatchlist ? null : day === state.day ? state.wlHits : watchlistMatches(day);
+
+  return (s) => {
+    if (!gardeLieu(s)) return false;
     if (f.from && s.s < f.from) return false;
     if (f.to && s.s > f.to) return false;
-    if (f.onlyWatchlist && !state.wlHits.has(s.m)) return false;
-    if (f.hidePreview && s.p) return false;
+    if (wl && !wl.has(s.m)) return false;
+    if (f.hidePreview && s.p && !f.event) return false; // les événements montrent les avant-premières
     if (f.hidePast && isToday && slot(s.s) < nowSlot) return false;
 
     const m = movies[s.m];
     if (!m) return false;
+    if (f.event && !sansEvent && !estEvent(s, m, f.event)) return false;
     if (f.genre && !(m.genres || []).includes(f.genre)) return false;
     if (f.minNote && (noteFilm(m)?.valeur ?? 0) < 3.5) return false;
 
@@ -734,8 +943,10 @@ function filteredShows() {
       if (mask !== idx.full) return false;
     }
     return true;
-  });
+  };
 }
+
+const filteredShows = (options) => (state.day ? state.day.shows.filter(filtreDe(state.day, options)) : []);
 
 /* ------------------------------------------------------------------- vue */
 
@@ -775,7 +986,7 @@ function ticketHTML(s, badge = '') {
   const mins = slot(s.s) - slot(nowHHMM());
   const past = isToday && mins < 0;
   const soon = isToday && !past && mins <= 120;
-  const kept = cartHas(state.date, s);
+  const kept = cartHas(state.day?.date ?? state.date, s);
   const cls = `time${past ? ' past' : ''}${s.p ? ' preview' : ''}${s.x ? ' unconfirmed' : ''}${soon ? ' soon' : ''}${kept ? ' kept' : ''}`;
   return `<button class="${cls}" data-show="${esc(JSON.stringify({ t: s.t, m: s.m, s: s.s, v: s.v, u: s.u }))}"
     title="${chipTitle(kept, s.p, s.x)}">${s.s} <em>${s.v}${s.p ? ' · AP' : ''}${s.x ? ' ?' : ''}</em>${badge}</button>`;
@@ -895,7 +1106,7 @@ function movieCard(m, theaterMap, total, { full = false, jours = '' } = {}) {
 
   const meta = [
     fmtRuntime(m.runtime),
-    (m.genres || []).slice(0, 3).join(', '),
+    esc((m.genres || []).slice(0, 3).join(', ')),
     m.year,
     noteHtml,
     m.pressRating ? `presse ${m.pressRating.toFixed(1).replace('.', ',')}` : '',
@@ -917,6 +1128,7 @@ function movieCard(m, theaterMap, total, { full = false, jours = '' } = {}) {
         ${wlToggle(m)}
         ${m.url ? `<a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(m.title)}</a>` : esc(m.title)}
         ${state.wlHits.has(m.id) ? `<span class="wl-badge" title="Dans ta liste à voir">à voir</span>` : ''}
+        ${evBadge(m, rows.flatMap((r) => r.shows))}
         <span class="group-sub">${plural(total, 'séance')} · ${plural(rows.length, 'cinéma')}</span>
       </h3>
       <div class="card-meta">${meta}</div>
@@ -969,7 +1181,7 @@ function theaterCard(t, movieMap, total, { full = false, jours = '' } = {}) {
       ${full && state.sheetMode === 'heure' ? sheetTimeline(rows.flatMap((r) => r.shows), 'theater') : shown.map((r) => `<div class="group">
         <div class="group-head">
           ${full ? `<button class="group-name linklike" data-film="${r.m.id}" title="Voir ce film partout">${esc(r.m.title)}</button>` : `<span class="group-name">${esc(r.m.title)}</span>`}
-          <span class="group-sub">${[fmtRuntime(r.m.runtime), (r.m.genres || [])[0], noteFilm(r.m) ? `★ ${noteFilm(r.m).valeur.toFixed(1).replace('.', ',')}` : ''].filter(Boolean).join(' · ')}</span>
+          <span class="group-sub">${[fmtRuntime(r.m.runtime), esc((r.m.genres || [])[0] || ''), noteFilm(r.m) ? `★ ${noteFilm(r.m).valeur.toFixed(1).replace('.', ',')}` : ''].filter(Boolean).join(' · ')}</span>
         </div>
         <div class="times">${timesHTML(r.shows)}</div>
       </div>`).join('')}
@@ -1094,6 +1306,7 @@ function filmTile(m, theaterMap, total) {
     <span class="tile-poster">
       ${vignette ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(vignette)}" alt="">` : `<span class="tile-noposter">${esc(m.title)}</span>`}
       ${vu ? '<span class="tile-badge">à voir</span>' : ''}
+      ${evBadge(m, flat, 'tile-ev')}
       ${note ? `<span class="tile-note ${note.source === 'Letterboxd' ? 'lb' : 'ac'}">★ ${note.valeur.toFixed(1).replace('.', ',')}</span>` : ''}
     </span>
     <span class="tile-title">${esc(m.title)}</span>
@@ -1113,7 +1326,7 @@ function heureRow(s) {
   return `<div class="hr-row" data-film="${s.m}">
     <span class="hr-poster">${vignette ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(vignette)}" alt="">` : ''}</span>
     <span class="hr-what">
-      <span class="hr-title">${esc(m?.title)}${state.wlHits.has(s.m) ? ' <i class="hr-avoir">à voir</i>' : ''}</span>
+      <span class="hr-title">${esc(m?.title)}${state.wlHits.has(s.m) ? ' <i class="hr-avoir">à voir</i>' : ''}${m ? evBadge(m, [s]) : ''}</span>
       <span class="hr-where">${esc(lieu)}</span>
     </span>
     ${ticketHTML(s)}
@@ -1152,6 +1365,9 @@ function theaterTile(t, movieMap, total) {
  * l'app. Une seule source : afficherUi() remet l'écran dans l'état demandé.
  */
 let uiDepth = 0;
+// Page rechargée avec une fiche ouverte : on repart de la liste, l'étape gardée par
+// le navigateur rouvrirait cette fiche en fermant la suivante.
+if (history.state) history.replaceState(null, '');
 function afficherUi(sheet, panel) {
   state.filmOpen = sheet?.id ?? null;
   state.sheetKind = sheet?.kind ?? 'film';
@@ -1233,36 +1449,18 @@ function renderFilmSheet() {
 
 /**
  * Les jours où ce film passe, avec le nombre de séances, en tête du panneau.
- * Mêmes critères de lieu et de version que la liste (pas la recherche ni
- * l'horaire, propres à la journée affichée). Un clic change de jour sans
- * fermer le panneau.
+ * Mêmes critères que la liste : le nombre annoncé est celui qu'on trouve en
+ * touchant le jour. Un clic change de jour sans fermer le panneau.
  */
 let sheetDaysToken = 0;
 async function renderSheetDays(id, kind = 'film') {
   const token = ++sheetDaysToken;
-  const f = state.filters;
-  const garde = (s) => {
-    const t = state.byId.get(s.t);
-    if (!t || String(kind === 'theater' ? s.t : s.m) !== id) return false;
-    if (f.ugcOnly && !t.ugc) return false;
-    if (f.onlyFav && !state.favs.has(s.t)) return false;
-    if (f.depts.length && !f.depts.includes(t.dept)) return false;
-    if (f.city && t.city !== f.city) return false;
-    if (f.theater && s.t !== f.theater) return false;
-    if (f.version === 'VO' && s.v === 'VF') return false;
-    if (f.version === 'VF' && s.v !== 'VF') return false;
-    if (f.hidePreview && s.p) return false;
-    return true;
-  };
   const jours = [];
-  const auj = todayStr();
-  const maintenant = slot(nowHHMM());
   for (const d of state.index.days) {
     const day = await loadDay(d.date);
     if (token !== sheetDaysToken) return; // panneau changé entre-temps
-    // Aujourd'hui : comme la liste, sans les séances déjà commencées.
-    const passee = (x) => d.date === auj && f.hidePast && slot(x.s) < maintenant;
-    const n = day ? day.shows.filter((x) => garde(x) && !passee(x)).length : 0;
+    const garde = day && filtreDe(day);
+    const n = day ? day.shows.filter((x) => String(kind === 'theater' ? x.t : x.m) === id && garde(x)).length : 0;
     if (n) jours.push({ date: d.date, n });
   }
   const box = $('#sheetDays');
@@ -1282,7 +1480,7 @@ async function renderSheetDays(id, kind = 'film') {
 function filtresActifs() {
   const f = state.filters;
   return [f.from || f.to, f.version, f.genre, f.depts.length, f.city, f.theater, f.onlyFav,
-    f.radius, f.onlyWatchlist, f.hidePreview, !f.ugcOnly, !f.hidePast, f.minNote].filter(Boolean).length;
+    f.radius, f.onlyWatchlist, f.hidePreview, !f.ugcOnly, !f.hidePast, f.minNote, f.event].filter(Boolean).length;
 }
 
 /** Raccourcis du téléphone et pastilles de la barre du bas, en accord avec les filtres. */
@@ -1297,6 +1495,7 @@ function syncQuick() {
     fav: f.onlyFav,
     avoir: f.onlyWatchlist,
     note: f.minNote,
+    event: Boolean(f.event),
   };
   for (const b of document.querySelectorAll('#quick [data-quick]')) b.classList.toggle('active', actif[b.dataset.quick]);
   const n = filtresActifs();
@@ -1395,6 +1594,7 @@ function render() {
   $('#filtersApply').textContent = shows.length ? `Voir ${plural(shows.length, 'séance')}` : 'Aucune séance avec ces filtres';
   renderHero(shows, entries);
   renderWlWeek().catch(() => {});
+  renderEvBar(state.filters.event ? filteredShows({ sansEvent: true }) : []);
 
   if (!entries.length) {
     const [, num] = fmtDate(state.date);
@@ -1448,13 +1648,10 @@ async function suggestOtherDates() {
     if (token !== crossToken) return; // la recherche a changé entre-temps
     if (!day) continue;
 
-    const idx = searchIndex(day);
+    const garde = filtreDe(day);
     const theaters = new Set();
     let n = 0;
-    for (const s of day.shows) {
-      const mask = (idx.movies.get(s.m) || 0) | (idx.theaters.get(s.t) || 0);
-      if (mask === idx.full) { n++; theaters.add(s.t); }
-    }
+    for (const s of day.shows) if (garde(s)) { n++; theaters.add(s.t); }
     if (n) found.push({ date: d.date, n, theaters: [...theaters] });
   }
 
@@ -1462,7 +1659,7 @@ async function suggestOtherDates() {
   if (!box || token !== crossToken) return;
 
   if (!found.length) {
-    box.textContent = `« ${query} » n'est programmé à aucune des dates téléchargées.`;
+    box.textContent = `« ${query} » n'est programmé à aucune des dates téléchargées${filtresActifs() ? ' avec les filtres actuels' : ''}.`;
     return;
   }
 
@@ -1578,6 +1775,7 @@ $('#quick').addEventListener('click', (e) => {
     case 'fav': f.onlyFav = !f.onlyFav; break;
     case 'avoir': f.onlyWatchlist = !f.onlyWatchlist; break;
     case 'note': f.minNote = !f.minNote; break;
+    case 'event': f.event = f.event ? '' : 'tous'; break;
     case 'proche':
       if (state.origin) { f.radius = ''; setOrigin(null); return; }
       return localiser(() => { state.sort = 'near'; $('#sort').value = 'near'; persist(); render(); });
@@ -1612,6 +1810,26 @@ $('#qClear').addEventListener('click', () => {
 $('#city').addEventListener('change', (e) => { state.filters.city = e.target.value; onFilterChange({ places: true }); });
 $('#theater').addEventListener('change', (e) => { state.filters.theater = e.target.value; onFilterChange(); });
 $('#genre').addEventListener('change', (e) => { state.filters.genre = e.target.value; onFilterChange(); });
+
+/* Événements : la liste déroulante des filtres, le bouton de la barre d'outils, les catégories du bandeau. */
+function choisirEvent(cat) {
+  state.filters.event = cat;
+  $('#evSel').value = cat;
+  onFilterChange();
+}
+$('#evSel').addEventListener('change', (e) => choisirEvent(e.target.value));
+$('#evToggle').addEventListener('click', () => choisirEvent(state.filters.event ? '' : 'tous'));
+$('#evClose').addEventListener('click', () => choisirEvent(''));
+$('#evCats').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-ev]');
+  if (b) choisirEvent(b.dataset.ev);
+});
+$('#evAgendaRow').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-ev-film]');
+  if (!b) return;
+  if (b.dataset.evDate !== state.date) await selectDate(b.dataset.evDate);
+  openFilm(b.dataset.evFilm, 'film');
+});
 $('#sort').addEventListener('change', (e) => { state.sort = e.target.value; onFilterChange(); });
 
 for (const [id, key] of [['from', 'from'], ['to', 'to']]) {
@@ -1626,7 +1844,7 @@ for (const [id, key] of [['onlyFav', 'onlyFav'], ['hidePast', 'hidePast'], ['hid
 }
 
 $('#reset').addEventListener('click', () => {
-  state.filters = { q: '', depts: [], city: '', theater: '', version: '', from: '', to: '', genre: '', onlyFav: false, hidePast: true, hidePreview: false, radius: '', onlyWatchlist: false, ugcOnly: true, minNote: false };
+  state.filters = { q: '', depts: [], city: '', theater: '', version: '', from: '', to: '', genre: '', onlyFav: false, hidePast: true, hidePreview: false, radius: '', onlyWatchlist: false, ugcOnly: true, minNote: false, event: '' };
   buildStaticFilters();
   buildGenres();
   onFilterChange();
@@ -1649,7 +1867,7 @@ $('#toastUndo').addEventListener('click', () => {
 function syncChips() {
   for (const chip of document.querySelectorAll('[data-show]')) {
     try {
-      const kept = cartHas(state.date, JSON.parse(chip.dataset.show));
+      const kept = cartHas(state.day?.date ?? state.date, JSON.parse(chip.dataset.show));
       chip.classList.toggle('kept', kept);
       chip.title = chipTitle(kept, chip.classList.contains('preview'), chip.classList.contains('unconfirmed'));
     } catch { /* attribut illisible */ }
@@ -1713,7 +1931,7 @@ $('#cartBody').addEventListener('click', (e) => {
  * au lancement, avec le chemin le plus court pour la remettre a jour.
  */
 function rappelerWatchlist() {
-  if (state.lbStatus?.pseudo) return; // relue toute seule : rien à rappeler
+  if (state.lbStatus?.pseudo || !state.watchlist?.length) return; // relue toute seule, ou vidée : rien à rappeler
   const age = watchlistAgeDays();
   if (age === null || age < 3) return;
   const pseudo = load('cineidf.lbUser', null);
@@ -1892,17 +2110,13 @@ $('#wlPerso').addEventListener('click', (e) => {
 
 /**
  * Les films de ta watchlist qui passent dans les jours récupérés, avec les
- * jours concernés. Mêmes critères de lieu que la liste (carte UGC, départements,
- * favoris…). Recalculé seulement quand la watchlist, les données ou ces
+ * jours concernés. Mêmes filtres que la liste. Recalculé seulement quand la watchlist, les données ou ces
  * critères changent.
  */
 let wlWeekKey = '';
 let wlWeekToken = 0;
 async function renderWlWeek() {
-  const f = state.filters;
-  const cle = JSON.stringify([state.index?.generatedAt, state.index?.days?.map((d) => d.shows),
-    state.watchlist?.length, state.wlLocal.size, state.wlPerso.length, f.ugcOnly, f.onlyFav, f.depts, f.city, f.theater, f.version,
-    Object.keys(state.ratings).length, todayStr()]);
+  const cle = cleBandeaux();
   if (cle === wlWeekKey) return;
   wlWeekKey = cle;
   const token = ++wlWeekToken;
@@ -1910,18 +2124,6 @@ async function renderWlWeek() {
   const aVoir = Boolean(state.watchlist?.length) || state.wlLocal.size > 0 || state.wlPerso.length > 0;
   if (!aVoir || !state.index) { box.hidden = true; return; }
 
-  const garde = (x) => {
-    const t = state.byId.get(x.t);
-    if (!t) return false;
-    if (f.ugcOnly && !t.ugc) return false;
-    if (f.onlyFav && !state.favs.has(x.t)) return false;
-    if (f.depts.length && !f.depts.includes(t.dept)) return false;
-    if (f.city && t.city !== f.city) return false;
-    if (f.theater && x.t !== f.theater) return false;
-    if (f.version === 'VO' && x.v === 'VF') return false;
-    if (f.version === 'VF' && x.v !== 'VF') return false;
-    return true;
-  };
   const auj = todayStr();
   const maintenant = slot(nowHHMM());
   const films = new Map(); // id -> { m, jours: [date] }
@@ -1931,6 +2133,7 @@ async function renderWlWeek() {
     if (!day) continue;
     const ids = watchlistMatches(day);
     if (!ids.size) continue;
+    const garde = filtreDe(day);
     const presents = new Set(day.shows
       .filter((x) => ids.has(x.m) && garde(x) && !(d.date === auj && slot(x.s) < maintenant))
       .map((x) => x.m));
@@ -2091,11 +2294,14 @@ $('#wlFile').addEventListener('change', async (e) => {
 
 $('#wlClear').addEventListener('click', () => {
   state.watchlist = null;
-  state.wlImportedAt = null;
+  // Daté de maintenant : sinon la copie gardée par le PC revient dans les 15 s.
+  state.wlImportedAt = new Date().toISOString();
   state.wlLocal = new Set();
-  state.wlHits = new Set();
+  state.wlHits = watchlistMatches(state.day);
   state.filters.onlyWatchlist = false;
-  for (const k of ['cineidf.watchlist', 'cineidf.wlDate', 'cineidf.wlLocal']) localStorage.removeItem(k);
+  localStorage.removeItem('cineidf.watchlist');
+  save('cineidf.wlDate', state.wlImportedAt);
+  save('cineidf.wlLocal', []);
   renderWatchlist();
   onFilterChange();
 });
@@ -2193,13 +2399,11 @@ function onResultsClick(e) {
   const chip = e.target.closest('[data-show]');
   if (chip) {
     try {
-      const show = JSON.parse(chip.dataset.show);
-      cartToggle(state.date, show);
-      // On repeint uniquement la pastille cliquée : un render() complet ferait
-      // sauter la position de défilement, ce que le panier est censé éviter.
-      const kept = cartHas(state.date, show);
-      chip.classList.toggle('kept', kept);
-      chip.title = chipTitle(kept, chip.classList.contains('preview'), chip.classList.contains('unconfirmed'));
+      // La date de la liste affichée, pas du jour qu'on vient de toucher et qui charge
+      // encore. On ne repeint que les pastilles (la même séance peut être dans la
+      // fiche et dans la liste derrière) : un render() ferait sauter le défilement.
+      cartToggle(state.day?.date ?? state.date, JSON.parse(chip.dataset.show));
+      syncChips();
     } catch { /* attribut illisible */ }
     return;
   }
@@ -2262,7 +2466,10 @@ for (const el of document.querySelectorAll('[data-close-film]')) el.addEventList
 
 async function startRefresh() {
   setStatus('loading', 'Démarrage de la mise à jour…');
-  const res = await fetch('/api/refresh?days=5', { method: 'POST' });
+  const res = await fetch('/api/refresh?days=5', { method: 'POST' }).catch(() => null);
+  if (!res || (!res.ok && res.status !== 409)) {
+    return setStatus('error', res ? `Mise à jour refusée par le PC (erreur ${res.status}).` : 'PC injoignable : la mise à jour se lance depuis lui.', { retry: true });
+  }
   if (res.status === 409) {
     setStatus('loading', 'Une mise à jour est déjà en cours…');
   }
@@ -2459,8 +2666,9 @@ function metaText() {
 
 /** Recharge index + journée courante sans perdre filtres, tri ni position. */
 async function softRefresh() {
-  const index = await getJSON('/api/index');
-  if (!index) return;
+  const index = sansJoursPasses(await getJSON('/api/index'));
+  if (!index?.days.length) return;
+  if (!state.date) return location.reload(); // démarré sans programme valable : il est revenu
   const inchange = JSON.stringify(index.days) === JSON.stringify(state.index?.days);
   state.index = index;
 
@@ -2472,12 +2680,14 @@ async function softRefresh() {
     if (state.cart.length) prechargerJours().catch(() => {});
   }
   state.ratings = (await getJSON('/api/ratings')) || state.ratings;
-  const day = await loadDay(state.date);
-  if (!day) return;
+  renderDates();
+  const date = state.date;
+  const day = await loadDay(date);
+  if (!day || state.date !== date) return;
 
   state.day = day;
   state.search = null; // les masques dépendent du contenu de la journée
-  renderDates();
+  state.wlHits = watchlistMatches(day);
   renderUgc();
   buildGenres();
   render();
@@ -2612,6 +2822,7 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
  */
 async function prechargerJours() {
   for (const d of state.index?.days || []) await loadDay(d.date);
+  accorderPanier();
   renderCart(); // toutes les journées connues : les séances gardées peuvent être contrôlées
 }
 
@@ -2755,6 +2966,33 @@ function appliquerPerso(cle, v) {
   }
 }
 
+// Propre à cette fenêtre, comme les listes qu'elle décrit : lue une fois, puis tenue
+// ici. Partagée par localStorage, une deuxième fenêtre ouverte passait pour avoir
+// retiré ce que la première venait de garder.
+const persoBase = load('cineidf.persoBase', {});
+
+/** Repeint ce qui dépend des listes perso. */
+function repeindrePerso() {
+  renderCart();
+  if (!state.day) return;
+  state.wlHits = watchlistMatches(state.day);
+  renderWatchlist();
+  renderPerso();
+  render();
+  syncChips();
+}
+
+// Une autre fenêtre de l'app, sur le même appareil, a changé une liste.
+addEventListener('storage', (e) => {
+  const cle = PERSO[e.key];
+  if (!cle) return;
+  let v = [];
+  try { v = JSON.parse(e.newValue) ?? []; } catch { return; }
+  if (!Array.isArray(v) || memesElements(v, valeurLocale[cle](), clePerso[cle])) return;
+  appliquerPerso(cle, v);
+  repeindrePerso();
+});
+
 let persoEnCours = false;
 // Où en est la synchro, affiché dans « Mes séances » : sans ça, une synchro qui
 // échoue ne se voit pas.
@@ -2768,7 +3006,7 @@ async function syncPerso() {
   const arret = new AbortController();
   const minuterie = setTimeout(() => arret.abort(), 12000);
   try {
-    const base = load('cineidf.persoBase', {});
+    const base = persoBase;
     const envoi = {};
     for (const cle of Object.keys(valeurLocale)) {
       // Jamais synchronisé sur cet appareil : base vide, tout son contenu est ajouté.
@@ -2795,16 +3033,7 @@ async function syncPerso() {
       base[cle] = commun;
     }
     localStorage.setItem('cineidf.persoBase', JSON.stringify(base));
-    if (change) {
-      renderCart();
-      if (state.day) {
-        state.wlHits = watchlistMatches(state.day);
-        renderWatchlist();
-        renderPerso();
-        render();
-        syncChips();
-      }
-    }
+    if (change) repeindrePerso();
   } catch {
     synchro.erreur = 'PC injoignable'; // hors ligne : on réessaiera
   } finally {
@@ -2839,11 +3068,23 @@ async function auRetour() {
   if (!state.index) return;
   await softRefresh();
   const auj = todayStr();
-  if (state.date < auj && state.index.days.some((d) => d.date === auj)) await selectDate(auj);
+  if (state.date < auj && state.index.days[0]?.date >= auj) await selectDate(state.index.days[0].date);
   else render();
   await passerSiJourneeFinie();
   renderCart();
 }
+
+/**
+ * App laissée à l'écran : chaque minute, les séances commencées s'effacent et
+ * « dans 9 min » avance ; passé minuit, on change de jour. Rien pendant une
+ * lecture (fiche, panneau, saisie) : ce sera pour la minute suivante.
+ */
+setInterval(() => {
+  const saisie = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName);
+  if (document.hidden || !state.day || state.filmOpen != null || state.panel || saisie) return;
+  if (state.date < todayStr()) auRetour().catch(() => {});
+  else if (state.date === todayStr()) render();
+}, 60000);
 
 /**
  * Pour la même raison, l'app peut garder une vieille version en mémoire. Au

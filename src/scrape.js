@@ -17,7 +17,8 @@ import { ZONES, fetchTheatersForZone, fetchShowtimes, warmUp, throttle, configur
 import { geocodeTheaters } from './geocode.js';
 import { tagUgcIllimite } from './ugc.js';
 import { majNotesLetterboxd } from './letterboxd.js';
-import { SPARSE_RATIO, freshHours, localDate, referenceVolume } from './freshness.js';
+import { REGLES, SPARSE_RATIO, freshHours, localDate, referenceVolume } from './freshness.js';
+import { versionOf } from './version.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA = path.join(ROOT, 'data');
@@ -181,20 +182,6 @@ const runtimeToMinutes = (s) => {
   return (h ? Number(h[1]) * 60 : 0) + (m ? Number(m[1]) : 0) || null;
 };
 
-// AlloCine n'emet pas toujours le tag de sous-titrage : un film etranger en
-// "version originale" est de fait sous-titre en France. On tranche donc sur la
-// langue du film plutot que sur le tag, et on s'en tient a VF / VOST.
-function versionOf(showtime, languages = []) {
-  const french = languages.includes('FRENCH');
-  const subtitled = (showtime.tags || []).some((t) => t.startsWith('Localization.Subtitle.'));
-  switch (showtime.diffusionVersion) {
-    case 'ORIGINAL': return french && !subtitled ? 'VF' : 'VOST';
-    case 'DUBBED':
-    case 'LOCAL': return 'VF';
-    default: return subtitled ? 'VOST' : 'VF';
-  }
-}
-
 function bookingUrl(showtime) {
   const tickets = showtime.data?.ticketing || [];
   const direct = tickets.find((t) => t.provider !== 'relay')?.urls?.[0];
@@ -217,9 +204,24 @@ function castOf(mv, max = 4) {
     .slice(0, max);
 }
 
+// Age conseille par AlloCine (« À partir de 6 ans », etiquette de portee AGE).
+function ageOf(mv) {
+  for (const t of mv.relatedTags || []) {
+    if (t?.scope !== 'AGE') continue;
+    const n = /(\d+)\s*ans/.exec(t.name || '');
+    if (n) return Number(n[1]);
+  }
+  return undefined;
+}
+
 function movieRecord(mv) {
   return {
     id: mv.internalId,
+    // Type AlloCine quand ce n'est pas un long metrage ordinaire : SPECIAL_EVENT
+    // (evenement en salle), TV_MOVIE… Absent pour un film classique, pour ne
+    // pas alourdir les fichiers du jour.
+    kind: mv.type && mv.type !== 'FEATURE_FILM' ? mv.type : undefined,
+    age: ageOf(mv),
     directors: directorsOf(mv),
     cast: castOf(mv),
     title: (mv.title || mv.originalTitle || 'Sans titre').trim(),
@@ -251,7 +253,9 @@ function mergeTheater(day, byTheater, theaterId, results) {
   for (const entry of results) {
     const mv = entry.movie;
     if (!mv?.internalId) continue;
-    if (!day.movies[mv.internalId]) day.movies[mv.internalId] = movieRecord(mv);
+    // Toujours la fiche la plus recente : une ancienne fiche n'a pas forcement
+    // les champs ajoutes depuis (kind, age).
+    day.movies[mv.internalId] = movieRecord(mv);
 
     for (const list of Object.values(entry.showtimes || {})) {
       if (!Array.isArray(list)) continue;
@@ -312,7 +316,7 @@ async function scrapeDay(theaters, date, closed, offset, totalDays, reference = 
       const prev = await readJson(file);
       const ageH = prev.fetchedAt ? (Date.now() - Date.parse(prev.fetchedAt)) / 3600000 : Infinity;
       const sparse = (prev.counts?.shows ?? 0) < SPARSE_RATIO * reference;
-      if (prev.complete && !REFETCH && ageH < freshHours(offset, sparse)) {
+      if (prev.complete && !REFETCH && prev.regles === REGLES && ageH < freshHours(offset, sparse)) {
         log(`${date} : deja a jour (${prev.counts?.shows ?? 0} seances, il y a ${ageH.toFixed(1)} h)`);
         progress(theaters.length, prev.counts?.shows ?? 0);
         return prev.counts;
@@ -324,7 +328,7 @@ async function scrapeDay(theaters, date, closed, offset, totalDays, reference = 
         day = { ...emptyDay(date), ...prev, scanned: [] };
         inPlace = true;
         log(`${date} : rafraichissement sur place (${prev.counts?.shows ?? 0} seances restent affichees pendant l'operation)`);
-      } else if (prev.scanned?.length) {
+      } else if (prev.scanned?.length && prev.regles != null) {
         day = { ...emptyDay(date), ...prev, complete: false };
         log(`${date} : reprise (${prev.scanned.length}/${theaters.length} salles deja faites)`);
       }
@@ -365,6 +369,9 @@ async function scrapeDay(theaters, date, closed, offset, totalDays, reference = 
     day.fetchedAt = new Date().toISOString();
     // Sur place, la journee reste un instantane complet pendant toute l'operation.
     day.complete = inPlace || scanned.size >= theaters.length;
+    // 0 tant que tout n'est pas relu : une relecture coupee en route (blocage,
+    // veille) sera reprise, au lieu de passer pour fraiche jusqu'au lendemain.
+    day.regles = scanned.size >= theaters.length ? REGLES : 0;
     finalize(day, byTheater, theaters.length);
     await writeAtomic(file, JSON.stringify(day));
     await fsp.writeFile(CLOSED_FILE(), JSON.stringify(closed, null, 1));
